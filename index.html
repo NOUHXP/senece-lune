@@ -19,6 +19,17 @@ import {
   X
 } from 'lucide-react';
 
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInWithCustomToken, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, collection, onSnapshot, doc, setDoc, deleteDoc } from 'firebase/firestore';
+
+// --- Cloud Backend Setup ---
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+
 // --- Mock Initial Data ---
 const INITIAL_EXPERIMENTS = [
   {
@@ -120,8 +131,9 @@ const THEMES = {
 
 export default function App() {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [user, setUser] = useState(null);
   const [activeTab, setActiveTab] = useState('dashboard');
-  const [experiments, setExperiments] = useState(INITIAL_EXPERIMENTS);
+  const [experiments, setExperiments] = useState([]);
   const [selectedExperimentId, setSelectedExperimentId] = useState(null);
   const [lighting, setLighting] = useState('cyan');
   const [brightness, setBrightness] = useState(1);
@@ -129,23 +141,66 @@ export default function App() {
   
   const theme = THEMES[lighting];
 
-  // --- Handlers ---
-  const handleCreateExperiment = (newExp) => {
-    setExperiments([{ ...newExp, id: `exp-${Date.now()}`, dataPoints: [], status: 'Active' }, ...experiments]);
-    setActiveTab('experiments');
-  };
-
-  const handleAddDataPoint = (expId, dataPoint) => {
-    setExperiments(experiments.map(exp => {
-      if (exp.id === expId) {
-        return { ...exp, dataPoints: [...exp.dataPoints, { ...dataPoint, id: `dp-${Date.now()}` }] };
+  // --- Firebase Auth & Data Sync ---
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (error) {
+        console.error("Auth error", error);
       }
-      return exp;
-    }));
+    };
+    initAuth();
+    
+    const unsubscribe = onAuthStateChanged(auth, setUser);
+    return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    
+    const experimentsRef = collection(db, 'artifacts', appId, 'users', user.uid, 'experiments');
+    const unsubscribe = onSnapshot(experimentsRef, (snapshot) => {
+      const exps = [];
+      snapshot.forEach(doc => exps.push({ id: doc.id, ...doc.data() }));
+      // Sort newest first
+      exps.sort((a, b) => new Date(b.date) - new Date(a.date));
+      setExperiments(exps);
+    }, (err) => console.error("Database connection error:", err));
+    
+    return () => unsubscribe();
+  }, [user]);
+
+  // --- Handlers ---
+  const handleCreateExperiment = async (newExp) => {
+    if (!user) return;
+    const expId = `exp-${Date.now()}`;
+    const expData = { ...newExp, dataPoints: [], status: 'Active' };
+    
+    await setDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'experiments', expId), expData);
+    setActiveTab('experiments');
+    setSelectedExperimentId(expId);
   };
 
-  const handleDeleteExperiment = (expId) => {
-    setExperiments(experiments.filter(e => e.id !== expId));
+  const handleAddDataPoint = async (expId, dataPoint) => {
+    if (!user) return;
+    const exp = experiments.find(e => e.id === expId);
+    if (!exp) return;
+    
+    const updatedDataPoints = [...(exp.dataPoints || []), { ...dataPoint, id: `dp-${Date.now()}` }];
+    await setDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'experiments', expId), { 
+      ...exp, 
+      dataPoints: updatedDataPoints 
+    });
+  };
+
+  const handleDeleteExperiment = async (expId) => {
+    if (!user) return;
+    await deleteDoc(doc(db, 'artifacts', appId, 'users', user.uid, 'experiments', expId));
     if (selectedExperimentId === expId) setSelectedExperimentId(null);
   };
 
